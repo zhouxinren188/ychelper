@@ -13,6 +13,7 @@ const hotBuild = fs.readFileSync(path.join(root, 'scripts', 'make-hot-update.js'
 const hotLoginBuild = fs.readFileSync(path.join(root, 'scripts', 'hot-update-login.js'), 'utf8');
 const artifactVerifier = fs.readFileSync(path.join(root, 'scripts', 'verify-release-artifacts.js'), 'utf8');
 const onlineVerifier = fs.readFileSync(path.join(root, 'scripts', 'verify-online-release.js'), 'utf8');
+const releaseSmokePowerShell = fs.readFileSync(path.join(root, 'scripts', 'release-smoke.ps1'), 'utf8');
 const installerInclude = fs.readFileSync(path.join(root, 'build', 'installer.nsh'), 'utf8');
 const releaseBaselines = JSON.parse(fs.readFileSync(path.join(root, 'release-baselines.json'), 'utf8'));
 
@@ -175,5 +176,12 @@ assert.match(onlineVerifier, /AbortSignal\.timeout\(timeoutMs\)/,
   '线上发布验收的每个网络请求必须设置超时，禁止永久挂起');
 assert.doesNotMatch(onlineVerifier, /changelog\.includes\('自动更新'\)/,
   'UTF-8 中文校验不得依赖某个固定更新文案');
+assert.match(releaseSmokePowerShell, /function Restore-OriginalInstallationState/,
+  '真实升级冒烟测试必须集中恢复原注册信息、快捷方式和安装缓存');
+assert.match(
+  releaseSmokePowerShell,
+  /Restore-OriginalInstallationState[\s\S]*Start-Sleep -Seconds 5[\s\S]*Restore-OriginalInstallationState/,
+  '真实升级冒烟测试必须在NSIS退出竞态后再次恢复原安装状态'
+);
 
 console.log('更新流程契约测试通过：启动顺序、差分下载、续传兜底、跨多版本、自动安装和更新内容展示均已覆盖');

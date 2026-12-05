@@ -21,6 +21,27 @@ foreach ($releaseIndex in 0..1) {
   if (Test-Path -LiteralPath $releaseLinks[$releaseIndex]) { Copy-Item -LiteralPath $releaseLinks[$releaseIndex] -Destination (Join-Path $releaseBackup "shortcut-$releaseIndex.lnk") }
 }
 if (Test-Path -LiteralPath $releaseInstallerCache) { Copy-Item -LiteralPath $releaseInstallerCache -Destination (Join-Path $releaseBackup 'installer-cache.exe') }
+
+function Restore-OriginalInstallationState {
+  foreach ($releaseIndex in 0..1) {
+    if (Test-Path -LiteralPath $releaseRegistryPaths[$releaseIndex]) {
+      & reg.exe delete $releaseRegistry[$releaseIndex] /f | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot remove isolated installation registration' }
+    }
+    if ($releaseRegistryExisted[$releaseIndex]) {
+      & reg.exe import (Join-Path $releaseBackup "registry-$releaseIndex.reg") | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Original installation registry restore failed' }
+    }
+    $releaseSavedLink = Join-Path $releaseBackup "shortcut-$releaseIndex.lnk"
+    if (Test-Path -LiteralPath $releaseSavedLink) { Copy-Item -LiteralPath $releaseSavedLink -Destination $releaseLinks[$releaseIndex] -Force }
+    elseif (Test-Path -LiteralPath $releaseLinks[$releaseIndex]) { Remove-Item -LiteralPath $releaseLinks[$releaseIndex] }
+  }
+  $releaseSavedCache = Join-Path $releaseBackup 'installer-cache.exe'
+  if (Test-Path -LiteralPath $releaseSavedCache) { Copy-Item -LiteralPath $releaseSavedCache -Destination $releaseInstallerCache -Force }
+  elseif (Test-Path -LiteralPath $releaseInstallerCache) { Remove-Item -LiteralPath $releaseInstallerCache }
+  if ($releaseExeHash -and (Get-FileHash -LiteralPath $releaseExe).Hash -ne $releaseExeHash) { throw 'Original installed application changed' }
+}
+
 try {
   foreach ($releaseRegistryKey in $releaseRegistry) {
     $releaseRegistryIndex = [Array]::IndexOf($releaseRegistry, $releaseRegistryKey)
@@ -57,22 +78,11 @@ try {
 } finally {
   # Only stop executables installed in this exact temporary test directory.
   Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($releaseRoot + '\') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  foreach ($releaseIndex in 0..1) {
-    if (Test-Path -LiteralPath $releaseRegistryPaths[$releaseIndex]) {
-      & reg.exe delete $releaseRegistry[$releaseIndex] /f | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'Cannot remove isolated installation registration' }
-    }
-    if ($releaseRegistryExisted[$releaseIndex]) {
-      & reg.exe import (Join-Path $releaseBackup "registry-$releaseIndex.reg") | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'Original installation registry restore failed' }
-    }
-    $releaseSavedLink = Join-Path $releaseBackup "shortcut-$releaseIndex.lnk"
-    if (Test-Path -LiteralPath $releaseSavedLink) { Copy-Item -LiteralPath $releaseSavedLink -Destination $releaseLinks[$releaseIndex] -Force }
-    elseif (Test-Path -LiteralPath $releaseLinks[$releaseIndex]) { Remove-Item -LiteralPath $releaseLinks[$releaseIndex] }
-  }
-  $releaseSavedCache = Join-Path $releaseBackup 'installer-cache.exe'
-  if (Test-Path -LiteralPath $releaseSavedCache) { Copy-Item -LiteralPath $releaseSavedCache -Destination $releaseInstallerCache -Force }
-  elseif (Test-Path -LiteralPath $releaseInstallerCache) { Remove-Item -LiteralPath $releaseInstallerCache }
-  if ($releaseExeHash -and (Get-FileHash -LiteralPath $releaseExe).Hash -ne $releaseExeHash) { throw 'Original installed application changed' }
+  Restore-OriginalInstallationState
+  # NSIS can finish writing shortcuts a moment after the upgraded app becomes
+  # visible. Restore twice so a late installer write cannot leave the user's
+  # real desktop/start-menu links pointing at the isolated fixture.
+  Start-Sleep -Seconds 5
+  Restore-OriginalInstallationState
   Write-Output "ORIGINAL_INSTALLATION_SHORTCUTS_CACHE_RESTORED fixture=$releaseRoot"
 }
