@@ -136,7 +136,8 @@ assert.match(onlineVerifier, /function isValidChineseChangelog/);
 assert.match(onlineVerifier, /release-baselines\.json/);
 assert.match(onlineVerifier, /基线清单未登记目标版本/);
 assert(releaseBaselines.versions.includes('1.0.66'));
-assert(releaseBaselines.versions.includes('1.0.74'));
+assert(releaseBaselines.versions.includes('1.0.93'));
+assert(!releaseBaselines.versions.includes('1.0.74'));
 assert(!releaseBaselines.versions.includes('1.0.63'));
 assert.strictEqual(new Set(releaseBaselines.versions).size, releaseBaselines.versions.length);
 assert.deepStrictEqual(

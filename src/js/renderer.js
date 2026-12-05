@@ -955,6 +955,7 @@ async function executeTasks() {
     // 每次从头执行都以本次结果为准，避免上一次失败留下的标记让成功重试仍显示“部分成功”。
     task.hasLabelFailure = false;
     task.failedLabelSkus = [];
+    task.executionSkus = Array.isArray(task.skus) ? [...task.skus] : [];
     task.status = 'running';
     renderTaskTable();
     await persistLabelTasks();
@@ -992,7 +993,7 @@ async function executeTasks() {
         addLog('warn', `[${skuLabel}] 已停止`);
       } else if (task.hasLabelFailure) {
         task.status = 'partial';
-        addLog('warn', `[${skuLabel}] 完成（部分SKU打标失败）`);
+        addLog('warn', `[${skuLabel}] 完成（部分SKU处理失败）`);
       } else {
         task.status = 'success';
         addLog('success', `[${skuLabel}] 全部完成`);
@@ -1121,6 +1122,74 @@ function getTaskSteps(task) {
 
 const LABEL_STOCK_CHECK_INTERVAL_MS = 10000;
 const LABEL_STOCK_READY_SETTLE_DELAY_MS = 60000;
+const SHOP_IMPORT_CONFIRM_INTERVAL_MS = 10000;
+const SHOP_IMPORT_CONFIRM_TIMEOUT_MS = 120000;
+
+function getTaskExecutionSkus(task) {
+  if (Array.isArray(task?.executionSkus)) return task.executionSkus;
+  return Array.isArray(task?.skus) ? task.skus : [];
+}
+
+function parseShopImportCounts(uploadResult) {
+  const message = String(uploadResult?.data?.msg || '');
+  const match = message.match(/成功\s*(\d+)\s*条[\s\S]*?失败\s*(\d+)\s*条/);
+  if (!match) return null;
+  return {
+    successCount: Number(match[1]),
+    failCount: Number(match[2])
+  };
+}
+
+function excludeTaskSkus(task, excludedSkus) {
+  const excluded = new Set((excludedSkus || []).map(sku => String(sku)));
+  if (excluded.size === 0) return;
+  task.executionSkus = getTaskExecutionSkus(task).filter(sku => !excluded.has(String(sku)));
+  task.failedLabelSkus = [...new Set([
+    ...(Array.isArray(task.failedLabelSkus) ? task.failedLabelSkus : []),
+    ...excluded
+  ])];
+  task.hasLabelFailure = true;
+}
+
+async function confirmPartialShopImport(task, batchSkus, expectedSuccessCount, skuLabel) {
+  const startedAt = Date.now();
+  let bestFoundSkus = [];
+  let attempt = 0;
+
+  while (!stopRequested && Date.now() - startedAt <= SHOP_IMPORT_CONFIRM_TIMEOUT_MS) {
+    attempt++;
+    const queryResult = await window.electronAPI.queryShopGoods({ skus: batchSkus });
+    if (!queryResult?.success) {
+      throw new Error(`店铺商品导入结果确认失败: ${queryResult?.error || '商品查询异常'}`);
+    }
+
+    const resultMap = queryResult.results || {};
+    const foundSkus = batchSkus.filter(sku => resultMap[sku]?.raw);
+    if (foundSkus.length > bestFoundSkus.length) bestFoundSkus = foundSkus;
+
+    if (foundSkus.length >= expectedSuccessCount) {
+      const foundSet = new Set(foundSkus.map(sku => String(sku)));
+      return batchSkus.filter(sku => !foundSet.has(String(sku)));
+    }
+
+    addLog(
+      'info',
+      `[${skuLabel}] 店铺商品异步导入确认第${attempt}次：已查到${foundSkus.length}/${expectedSuccessCount}个成功SKU，10秒后重查`
+    );
+
+    let elapsed = 0;
+    while (elapsed < SHOP_IMPORT_CONFIRM_INTERVAL_MS && !stopRequested) {
+      const waitMs = Math.min(200, SHOP_IMPORT_CONFIRM_INTERVAL_MS - elapsed);
+      await sleep(waitMs);
+      elapsed += waitMs;
+    }
+  }
+
+  if (stopRequested) return null;
+  throw new Error(
+    `店铺商品导入结果确认超时：接口提示成功${expectedSuccessCount}个，当前仅查到${bestFoundSkus.length}个；已停止后续任务，避免误处理SKU`
+  );
+}
 
 async function waitForInventoryBeforeJdLabel(task, skuLabel) {
   if (!task.inventorySellerId || !task.shopDeptId || !task.shopId || !task.warehouseId) {
@@ -1129,13 +1198,15 @@ async function waitForInventoryBeforeJdLabel(task, skuLabel) {
 
   let attempt = 0;
   let previousMissingDiagnosis = '';
+  const inventorySkus = getTaskExecutionSkus(task);
+  if (inventorySkus.length === 0) throw new Error('没有可参与库存校验的SKU');
   while (!stopRequested) {
     attempt++;
-    addLog('info', `[${skuLabel}] 库存前置检查第${attempt}次：正在查询${task.skus.length}个SKU...`);
+    addLog('info', `[${skuLabel}] 库存前置检查第${attempt}次：正在查询${inventorySkus.length}个SKU...`);
     let result;
     try {
       result = await window.electronAPI.queryShopStock({
-        skus: task.skus,
+        skus: inventorySkus,
         sellerId: task.inventorySellerId,
         deptId: task.shopDeptId,
         shopId: task.shopId,
@@ -1288,7 +1359,9 @@ async function uploadWithRetry(uploadParams, label, sku, maxRetries = 5, logWrit
 async function executeStep(step, task) {
   const userData = await window.electronAPI.getUserData();
   const cfg = task.config;
-  const skuLabel = task.skus.length <= 3 ? task.skus.join(',') : `${task.skus.slice(0, 3).join(',')}等${task.skus.length}个`;
+  const executionSkus = getTaskExecutionSkus(task);
+  if (executionSkus.length === 0) throw new Error('没有可参与后续任务的SKU');
+  const skuLabel = executionSkus.length <= 3 ? executionSkus.join(',') : `${executionSkus.slice(0, 3).join(',')}等${executionSkus.length}个`;
 
   // 将数组按批次拆分（安全兜底，正常任务已在添加时拆分）
   function splitBatches(arr, size) {
@@ -1306,8 +1379,8 @@ async function executeStep(step, task) {
         addLog('warn', `[${skuLabel}] 缺少商家ID（vendorId），跳过上传`);
         break;
       }
-      const batches = splitBatches(task.skus, BATCH_SIZE);
-      if (batches.length > 1) addLog('info', `[${skuLabel}] 共${task.skus.length}个SKU，分${batches.length}批上传（每批最多${BATCH_SIZE}）`);
+      const batches = splitBatches(executionSkus, BATCH_SIZE);
+      if (batches.length > 1) addLog('info', `[${skuLabel}] 共${executionSkus.length}个SKU，分${batches.length}批上传（每批最多${BATCH_SIZE}）`);
       for (let i = 0; i < batches.length; i++) {
         const batchLabel = batches.length > 1 ? `批次${i + 1}/${batches.length}` : '';
         const result = await window.electronAPI.generateExcel({
@@ -1317,12 +1390,37 @@ async function executeStep(step, task) {
         if (!result.success) throw new Error(result.error);
         addLog('info', `[${skuLabel}] ${batchLabel} 已生成: PopGoodsImportTemplate.xls (${batches[i].length}个SKU)`);
         addLog('info', `[${skuLabel}] ${batchLabel} 正在上传到店铺商品管理...`);
-        await uploadWithRetry({
+        const uploadResult = await uploadWithRetry({
           type: 'popGoodsImport',
           filePath: result.filePath,
           params: { spShopNo }
         }, `店铺商品导入${batchLabel}`, skuLabel);
+
+        if (!uploadResult?.success || uploadResult?.data?.result !== true) {
+          throw new Error(`店铺商品导入${batchLabel}失败: ${uploadResult?.error || uploadResult?.data?.msg || '未知错误'}`);
+        }
+
+        const counts = parseShopImportCounts(uploadResult);
+        if (counts?.failCount > 0) {
+          addLog(
+            'warn',
+            `[${skuLabel}] 店铺商品导入${batchLabel}部分失败：成功${counts.successCount}个，失败${counts.failCount}个；正在确认失败SKU`
+          );
+          const failedImportSkus = await confirmPartialShopImport(
+            task,
+            batches[i],
+            counts.successCount,
+            skuLabel
+          );
+          if (failedImportSkus === null || stopRequested) return;
+          excludeTaskSkus(task, failedImportSkus);
+          addLog(
+            'warn',
+            `[${skuLabel}] 已剔除${failedImportSkus.length}个店铺商品导入失败SKU，后续仅处理${getTaskExecutionSkus(task).length}个SKU`
+          );
+        }
       }
+      if (getTaskExecutionSkus(task).length === 0) throw new Error('全部SKU均未能导入当前店铺，已停止后续任务');
       break;
     }
 
@@ -1335,7 +1433,7 @@ async function executeStep(step, task) {
 
       // 先查询店铺商品数据获取 id 和 status
       addLog('info', `[${skuLabel}] 正在查询店铺商品状态...`);
-      const csgRes = await window.electronAPI.queryShopGoods({ skus: task.skus });
+      const csgRes = await window.electronAPI.queryShopGoods({ skus: executionSkus });
       if (!csgRes.success) throw new Error(`商品查询失败: ${csgRes.error}`);
 
       if (csgRes.failed && csgRes.failed.length > 0) {
@@ -1345,7 +1443,7 @@ async function executeStep(step, task) {
       const csgMap = csgRes.results || {};
       const allIds = [];
       let skippedCount = 0;
-      for (const sku of task.skus) {
+      for (const sku of executionSkus) {
         const item = csgMap[sku]?.raw;
         if (item && item.id) {
           if (needActionStatus(item.status)) {
@@ -1437,7 +1535,7 @@ async function executeStep(step, task) {
 
       // 先查询店铺商品数据获取 goodsId
       addLog('info', `[${skuLabel}] 正在查询商品主数据...`);
-      const mdCsgRes = await window.electronAPI.queryShopGoods({ skus: task.skus });
+      const mdCsgRes = await window.electronAPI.queryShopGoods({ skus: executionSkus });
       if (!mdCsgRes.success) throw new Error(`商品查询失败: ${mdCsgRes.error}`);
 
       if (mdCsgRes.failed && mdCsgRes.failed.length > 0) {
@@ -1446,7 +1544,7 @@ async function executeStep(step, task) {
 
       const mdCsgMap = mdCsgRes.results || {};
       const goodsIds = [];
-      for (const sku of task.skus) {
+      for (const sku of executionSkus) {
         const item = mdCsgMap[sku]?.raw;
         if (item) {
           const gid = item.goodsId || item.id;
@@ -1534,7 +1632,7 @@ async function executeStep(step, task) {
 
       // 先查询店铺商品完整数据
       addLog('info', `[${skuLabel}] 正在查询店铺商品数据...`);
-      const csgResult = await window.electronAPI.queryShopGoods({ skus: task.skus });
+      const csgResult = await window.electronAPI.queryShopGoods({ skus: executionSkus });
       if (!csgResult.success) throw new Error(`商品查询失败: ${csgResult.error}`);
 
       if (csgResult.failed && csgResult.failed.length > 0) {
@@ -1542,7 +1640,7 @@ async function executeStep(step, task) {
       }
 
       const csgMap = csgResult.results || {};
-      const validSkus = task.skus.filter(sku => csgMap[sku] && csgMap[sku].raw);
+      const validSkus = executionSkus.filter(sku => csgMap[sku] && csgMap[sku].raw);
       if (validSkus.length === 0) throw new Error('所有SKU均未查询到商品数据，无法继续');
 
       addLog('info', `[${skuLabel}] 成功查询到 ${validSkus.length} 个商品，库存比例: ${ratioValue}%`);
@@ -1620,8 +1718,8 @@ async function executeStep(step, task) {
     }
 
     case 'logistics': {
-      const batches = splitBatches(task.skus, BATCH_SIZE);
-      if (batches.length > 1) addLog('info', `[${skuLabel}] 共${task.skus.length}个SKU，分${batches.length}批上传`);
+      const batches = splitBatches(executionSkus, BATCH_SIZE);
+      if (batches.length > 1) addLog('info', `[${skuLabel}] 共${executionSkus.length}个SKU，分${batches.length}批上传`);
       for (let i = 0; i < batches.length; i++) {
         const batchLabel = batches.length > 1 ? `批次${i + 1}/${batches.length}` : '';
         const result = await window.electronAPI.generateExcel({
@@ -1655,14 +1753,14 @@ async function executeStep(step, task) {
         : suppliers[0];
       const supplierId = matchedSupplier?.supplierId || suppliers[0]?.supplierId || '';
       const departmentId = task.shopDeptId ? ('CBU' + task.shopDeptId) : (userData?.departmentId || '');
-      let purchaseSkus = task.skus;
+      let purchaseSkus = executionSkus;
       if (resolvePurchaseJdLabelPolicy(cfg) === 'remove') {
         addLog('info', `[${skuLabel}] 创建采购单前正在校验京配状态...`);
-        const csgResult = await window.electronAPI.queryShopGoods({ skus: task.skus });
+        const csgResult = await window.electronAPI.queryShopGoods({ skus: executionSkus });
         if (!csgResult?.success) {
           throw new Error(`采购京配校验失败: ${csgResult?.error || '商品查询失败'}`);
         }
-        const filtered = filterPurchaseSkusByJdLabel(task.skus, csgResult.results);
+        const filtered = filterPurchaseSkusByJdLabel(executionSkus, csgResult.results);
         purchaseSkus = filtered.keep;
         if (filtered.unresolved.length > 0) {
           addLog('info', `[${skuLabel}] ${filtered.unresolved.length}个SKU未查到京配状态，按未打标保留创建采购单`);
@@ -1718,7 +1816,7 @@ async function executeStep(step, task) {
 
       // 查询所有SKU对应的店铺商品信息
       addLog('info', `[${skuLabel}] 正在查询店铺商品信息...`);
-      const csgResult = await window.electronAPI.queryShopGoods({ skus: task.skus });
+      const csgResult = await window.electronAPI.queryShopGoods({ skus: executionSkus });
       if (!csgResult.success) {
         throw new Error(`店铺商品查询失败: ${csgResult.error}`);
       }
@@ -1731,7 +1829,7 @@ async function executeStep(step, task) {
       // 过滤出有完整信息的SKU（需要 id、shopId、deptId），同时保留SKU编号用于失败追踪
       const goodArray = [];
       const missingFields = [];
-      for (const sku of task.skus) {
+      for (const sku of executionSkus) {
         const info = csgMap[sku];
         if (!info || !info.raw) continue;
         const raw = info.raw;
@@ -1846,7 +1944,10 @@ async function executeStep(step, task) {
 
       // 将失败SKU保存到任务对象上，供UI展示；同时保存到输出目录文件供用户重新操作
       if (failedSkus.length > 0) {
-        task.failedLabelSkus = failedSkus;
+        task.failedLabelSkus = [...new Set([
+          ...(Array.isArray(task.failedLabelSkus) ? task.failedLabelSkus : []),
+          ...failedSkus
+        ])];
         task.hasLabelFailure = true;
         addLog('warn', `[${skuLabel}] 失败的SKU: ${failedSkus.join(', ')}`);
         // 保存到输出目录（兼容旧版本主进程：如果API不存在则跳过文件保存）
@@ -1863,9 +1964,9 @@ async function executeStep(step, task) {
           addLog('warn', `[${skuLabel}] 请手动复制失败SKU，点击"打开输出目录"保存后重新导入`);
         }
       }
-      if (cancelBeforePurchase && (jdFailCount > 0 || jdSuccessCount !== task.skus.length)) {
+      if (cancelBeforePurchase && (jdFailCount > 0 || jdSuccessCount !== executionSkus.length)) {
         throw new Error(
-          `采购前取消京配未全部成功（计划${task.skus.length}个，成功${jdSuccessCount}个），已停止后续采购和重新打标`
+          `采购前取消京配未全部成功（计划${executionSkus.length}个，成功${jdSuccessCount}个），已停止后续采购和重新打标`
         );
       }
       break;
@@ -6926,17 +7027,25 @@ function getNextCpLogisticsPlan(settings) {
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const activatedAt = new Date(settings.activatedAt || 0);
+  const toScheduledAt = time => {
+    const [hour, minute] = String(time || '00:00').split(':').map(Number);
+    const at = new Date(now);
+    at.setHours(hour || 0, minute || 0, 0, 0);
+    return at;
+  };
+  const addAt = toScheduledAt(settings.addTime);
+  const removeAt = toScheduledAt(settings.removeTime);
+  const addWindowClosed = addAt < removeAt && now >= removeAt;
   const candidates = [
     { action: 'add', label: '添加', time: settings.addTime, completed: settings.lastAddDate === today },
     { action: 'remove', label: '删除', time: settings.removeTime, completed: settings.lastRemoveDate === today }
   ].map(item => {
-    const [hour, minute] = String(item.time || '00:00').split(':').map(Number);
-    const at = new Date(now);
-    at.setHours(hour || 0, minute || 0, 0, 0);
+    const at = toScheduledAt(item.time);
     const blocked = settings.blockedDate === today && settings.blockedAction === item.action;
     const activatedAfterSchedule = !Number.isNaN(activatedAt.getTime()) && activatedAt > at;
-    const pending = !item.completed && !blocked && !activatedAfterSchedule && at <= now;
-    if (item.completed || blocked || activatedAfterSchedule) at.setDate(at.getDate() + 1);
+    const skippedLateAdd = item.action === 'add' && addWindowClosed;
+    const pending = !item.completed && !blocked && !activatedAfterSchedule && !skippedLateAdd && at <= now;
+    if (item.completed || blocked || activatedAfterSchedule || skippedLateAdd) at.setDate(at.getDate() + 1);
     return { ...item, at, pending };
   }).sort((left, right) => left.at - right.at);
   const next = candidates.find(item => item.pending) || candidates[0];

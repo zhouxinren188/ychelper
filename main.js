@@ -4801,6 +4801,7 @@ ipcMain.handle('delete-shop-account', async (event, id) => {
 
 // 店铺登录 - shop.jd.com
 let shopLoginWindow = null;
+let shopLoginAccountId = '';
 let shopLoggedIn = false;
 let shopLoginName = '';
 let pendingShopCredentials = null;
@@ -4809,9 +4810,14 @@ let activeShopAccountId = ''; // 当前活跃的店铺账号ID
 let shopPageWindow = null;           // 店铺后台浏览窗口
 let shopQueryInProgress = false;     // 自动查询任务锁
 let shopSffContextHeaders = null;    // 商品页官方请求生成的 DSM 环境头（仅保存在内存）
-const SHOP_ENVIRONMENT_CACHE_LIMIT = 3;
+const SHOP_ENVIRONMENT_CACHE_LIMIT = 1;
 const shopEnvironmentCache = new Map();
 const trackedShopEnvironmentWindows = new WeakSet();
+const SHOP_BACKEND_HOME_URL = 'https://shop.jd.com/';
+const SHOP_LOGIN_ENTRY_URL = 'https://passport.jd.com/common/loginPage?from=jzt&ReturnUrl='
+  + encodeURIComponent(SHOP_BACKEND_HOME_URL);
+const SHOP_LOGIN_FALLBACK_URL = 'https://passport.jd.com/new/login.aspx?ReturnUrl='
+  + encodeURIComponent(SHOP_BACKEND_HOME_URL);
 // 老款实测使用 Windows/.NET 兼容传输，并按“1页SPU -> 本页逐个SKU”串行处理。
 const SHOP_GOODS_DIRECT_QUERY_ENABLED = true;
 const shopSffTransportExecutable = app.isPackaged
@@ -4844,6 +4850,8 @@ function trackShopEnvironmentWindow(accountId, win) {
 }
 
 function destroyShopEnvironment(accountId) {
+  // 这里只回收 BrowserWindow 和内存中的请求上下文，绝不清理对应 persist 分区。
+  // 下次重新登录仍会从同一个分区恢复 Cookie、LocalStorage 和 IndexedDB。
   const normalizedAccountId = String(accountId || '');
   if (!normalizedAccountId) return;
   const cached = shopEnvironmentCache.get(normalizedAccountId);
@@ -4890,15 +4898,13 @@ function rememberShopEnvironment(accountId, win, contextHeaders = null) {
   return true;
 }
 
-function stashActiveShopEnvironment() {
-  const accountId = String(activeShopAccountId || '');
-  const win = shopPageWindow;
-  if (accountId && isUsableShopEnvironmentWindow(win)) {
-    win.hide();
-    rememberShopEnvironment(accountId, win, shopSffContextHeaders);
+function destroyShopEnvironmentsExcept(accountId = '') {
+  const preservedAccountId = String(accountId || '');
+  const accountIds = new Set(shopEnvironmentCache.keys());
+  if (activeShopAccountId) accountIds.add(String(activeShopAccountId));
+  for (const cachedAccountId of accountIds) {
+    if (cachedAccountId !== preservedAccountId) destroyShopEnvironment(cachedAccountId);
   }
-  shopPageWindow = null;
-  shopSffContextHeaders = null;
 }
 
 function restoreShopEnvironment(accountId) {
@@ -4991,6 +4997,84 @@ function applyShopBrowserUserAgent(win) {
     .replace(/\s*cloud-warehouse-assistant\/[\d.]+/g, '')
     .replace(/\s*ychelper\/[\d.]+/g, '');
   win.webContents.setUserAgent(cleanUA);
+}
+
+function createShopCookieSnapshot(cookies) {
+  return (Array.isArray(cookies) ? cookies : []).map(cookie => ({ ...cookie }));
+}
+
+function getShopCookieSetDetails(cookie) {
+  const domain = String(cookie?.domain || '').replace(/^\./, '');
+  if (!domain || !cookie?.name) return null;
+  const cookiePath = String(cookie.path || '/');
+  const details = {
+    url: `${cookie.secure ? 'https' : 'http'}://${domain}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`,
+    name: String(cookie.name),
+    value: String(cookie.value || ''),
+    path: cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`,
+    secure: Boolean(cookie.secure),
+    httpOnly: Boolean(cookie.httpOnly)
+  };
+  if (!cookie.hostOnly && cookie.domain) details.domain = String(cookie.domain);
+  if (['unspecified', 'no_restriction', 'lax', 'strict'].includes(cookie.sameSite)) {
+    details.sameSite = cookie.sameSite;
+  }
+  if (!cookie.session && Number.isFinite(Number(cookie.expirationDate))) {
+    details.expirationDate = Number(cookie.expirationDate);
+  }
+  return details;
+}
+
+async function restoreShopCookieSnapshot(shopSession, snapshot, accountId) {
+  await shopSession.clearStorageData({ storages: ['cookies'] });
+  let restoredCount = 0;
+  for (const cookie of createShopCookieSnapshot(snapshot)) {
+    const details = getShopCookieSetDetails(cookie);
+    if (!details) continue;
+    try {
+      await shopSession.cookies.set(details);
+      restoredCount += 1;
+    } catch (error) {
+      console.warn(`[店铺登录] 恢复账号[${accountId}]的 Cookie 失败:`, error.message || error);
+    }
+  }
+  console.log(`[店铺登录] 已恢复账号[${accountId}]登录前的 ${restoredCount} 条 Cookie`);
+}
+
+function takeShopEnvironmentForLogin(accountId) {
+  const normalizedAccountId = String(accountId || '');
+  if (!normalizedAccountId) return null;
+  if (!isUsableShopEnvironmentWindow(shopPageWindow)) {
+    restoreShopEnvironment(normalizedAccountId);
+  }
+  if (!isUsableShopEnvironmentWindow(shopPageWindow)) return null;
+
+  const win = shopPageWindow;
+  shopEnvironmentCache.delete(normalizedAccountId);
+  shopPageWindow = null;
+  shopSffContextHeaders = null;
+  console.log(`[店铺登录] 复用账号[${normalizedAccountId}]原有的浏览器环境重新登录`);
+  return win;
+}
+
+function isExpectedShopLoginNavigationAbort(error) {
+  return Number(error?.errno || error?.code) === -3 || /ERR_ABORTED/i.test(String(error?.message || ''));
+}
+
+async function loadShopLoginEntry(win) {
+  try {
+    await win.loadURL(SHOP_LOGIN_ENTRY_URL);
+  } catch (error) {
+    if (!isUsableShopEnvironmentWindow(win) || isExpectedShopLoginNavigationAbort(error)) return;
+    console.warn('[店铺登录] JZT 登录入口加载失败，改用京东通用登录入口:', error.message || error);
+    try {
+      await win.loadURL(SHOP_LOGIN_FALLBACK_URL);
+    } catch (fallbackError) {
+      if (!isExpectedShopLoginNavigationAbort(fallbackError)) {
+        console.error('[店铺登录] 京东通用登录入口加载失败:', fallbackError.message || fallbackError);
+      }
+    }
+  }
 }
 
 // 探测指定店铺账号，不切换当前账号，也不创建或加载浏览器窗口。
@@ -5134,6 +5218,7 @@ async function validateShopSession() {
 
   shopLoggedIn = false;
   if (probe.state === 'login') {
+    // 离线窗口不再参与查询，及时回收以降低内存；持久分区不会被清理。
     destroyShopEnvironment(validatingAccountId);
     return { loggedIn: false, shopName: '', expired: true };
   }
@@ -5289,23 +5374,33 @@ function buildShopLoginAutofillScript(username, password) {
 }
 
 async function createShopLoginWindow() {
-  // 重新登录只作废目标店铺的旧环境；其他店铺的独立环境继续保留。
+  // 重新登录优先接管尚存的旧窗口；若离线窗口已为节省内存而销毁，则新窗口
+  // 仍使用该账号原来的 persist 分区，不创建全新的浏览器身份。
   const accountId = pendingShopCredentials ? pendingShopCredentials.id || '' : '';
   if (shopLoginWindow && !shopLoginWindow.isDestroyed()) {
+    if (shopLoginAccountId === accountId) {
+      shopLoginWindow.show();
+      shopLoginWindow.focus();
+      return;
+    }
     shopLoginWindow.destroy();
     shopLoginWindow = null;
+    shopLoginAccountId = '';
   }
   if (accountId && activeShopAccountId !== accountId) {
-    stashActiveShopEnvironment();
+    destroyShopEnvironmentsExcept(accountId);
   }
   if (accountId) {
     activeShopAccountId = accountId;
-    destroyShopEnvironment(accountId);
     shopLoggedIn = false;
     shopLoginName = '';
   }
-  shopPageWindow = null;
-  shopSffContextHeaders = null;
+
+  const reusableShopWindow = takeShopEnvironmentForLogin(accountId);
+  if (!reusableShopWindow) {
+    shopPageWindow = null;
+    shopSffContextHeaders = null;
+  }
 
   // 确定当前店铺分区（基于 pendingShopCredentials 的 ID）
   const shopPartition = getShopPartition();
@@ -5313,30 +5408,43 @@ async function createShopLoginWindow() {
   // 从 cookie 文件恢复 session（免登录）
   // 仅在分区为空时恢复（重启后 session cookie 丢失），避免破坏同一会话中的 live cookie
   const shopSession = session.fromPartition(shopPartition);
-  const existingShopCookies = await shopSession.cookies.get({});
+  let existingShopCookies = await shopSession.cookies.get({});
   if (existingShopCookies.length === 0 && activeShopAccountId && cookieManager.validateCookieFile('shop', activeShopAccountId)) {
     console.log(`店铺端: 分区无 cookie，从文件恢复（免登录）, 账号ID: [${activeShopAccountId}]`);
     await cookieManager.importCookies(shopSession, 'shop', activeShopAccountId);
+    existingShopCookies = await shopSession.cookies.get({});
   } else if (existingShopCookies.length === 0) {
     // 无有效 cookie 文件且分区为空，清除确保全新登录页
     await shopSession.clearStorageData({ storages: ['cookies'] });
   } else {
     console.log(`店铺端: 分区已有 ${existingShopCookies.length} 条 cookie，跳过文件恢复`);
   }
+  const originalCookieSnapshot = createShopCookieSnapshot(existingShopCookies);
 
-  shopLoginWindow = new BrowserWindow({
-    width: 1100,
-    height: 750,
-    title: '京东店铺后台 - 登录',
-    webPreferences: {
-      partition: shopPartition,
-      nodeIntegration: false,
-      contextIsolation: true
-    }
-  });
+  shopLoginWindow = reusableShopWindow || new BrowserWindow({
+      width: 1100,
+      height: 750,
+      title: '京东店铺后台 - 登录',
+      webPreferences: {
+        partition: shopPartition,
+        nodeIntegration: false,
+        contextIsolation: true
+      }
+    });
+  shopLoginAccountId = String(accountId || '');
 
+  shopLoginWindow.setTitle('京东店铺后台 - 登录');
   shopLoginWindow.setMenuBarVisibility(false);
   applyShopBrowserUserAgent(shopLoginWindow);
+  if (shopLoginWindow.isMinimized()) shopLoginWindow.restore();
+  shopLoginWindow.show();
+  shopLoginWindow.focus();
+
+  // 复用隐藏的后台窗口时，移除上一次登录流程留下的页面事件监听，避免旧密码
+  // 的自动填充器与本次登录同时运行。商品查询窗口本身不使用这些事件。
+  for (const eventName of ['did-finish-load', 'did-frame-finish-load', 'dom-ready', 'did-navigate']) {
+    shopLoginWindow.webContents.removeAllListeners(eventName);
+  }
 
   // 必须在首次导航前开始监听，否则新版首页可能在 did-navigate 事件之前
   // 就已经完成 findShopInfo 请求，登录完成逻辑会永远等不到店铺资料。
@@ -5347,8 +5455,9 @@ async function createShopLoginWindow() {
   officialInfoCapture.ready.catch(error => {
     console.warn('[店铺登录] 官方店铺资料响应监听启动失败:', error.message || error);
   });
-  // 网络监听异步初始化，不能阻塞首次导航，否则窗口会先显示成白屏。
-  shopLoginWindow.loadURL('https://shop.jd.com');
+  // 使用京东 JZT 官方登录入口。已有会话会直接返回店铺后台，失效会话也在原
+  // 持久环境中完成认证；不再先访问首页再被动跳转到另一套商家登录入口。
+  loadShopLoginEntry(shopLoginWindow);
 
   // 蚂蚁工具箱的可靠做法是：页面加载后延迟 2 秒，由主进程发起一次短注入。
   // 这里沿用该方式，并由主进程定时重试；每次注入都会立即返回，因此页面二次
@@ -5605,6 +5714,7 @@ async function createShopLoginWindow() {
         shopPageWindow = retainedShopWindow;
         shopSffContextHeaders = null;
         shopLoginWindow = null;
+        shopLoginAccountId = '';
         retainedShopWindow.setTitle('店铺后台 - ' + shopLoginName);
         retainedShopWindow.hide();
         rememberShopEnvironment(retainedAccountId, retainedShopWindow, null);
@@ -5629,7 +5739,15 @@ async function createShopLoginWindow() {
   createdShopLoginWindow.on('closed', () => {
     stopShopCredentialAutofill();
     officialInfoCapture.dispose();
-    if (shopLoginWindow === createdShopLoginWindow) shopLoginWindow = null;
+    if (shopLoginWindow === createdShopLoginWindow) {
+      shopLoginWindow = null;
+      shopLoginAccountId = '';
+    }
+    if (!shopLoginFinalized && !appIsQuitting) {
+      restoreShopCookieSnapshot(shopSession, originalCookieSnapshot, accountId).catch(error => {
+        console.error(`[店铺登录] 账号[${accountId}]取消登录后恢复 Cookie 失败:`, error.message || error);
+      });
+    }
   });
 }
 
@@ -5781,12 +5899,14 @@ ipcMain.handle('switch-shop-account', async (event, account) => {
 
   clearShopGoodsResumeCheckpoint();
 
-  // 登录窗口不能跨账号保留；已登录的后台窗口按账号独立放入缓存。
+  // 登录窗口不能跨账号保留；切店时只保留目标店铺环境，旧店铺查询结果已经
+  // 回到渲染进程或任务结果文件，不再依赖后台页面窗口。
   if (shopLoginWindow && !shopLoginWindow.isDestroyed()) {
     shopLoginWindow.destroy();
     shopLoginWindow = null;
+    shopLoginAccountId = '';
   }
-  stashActiveShopEnvironment();
+  destroyShopEnvironmentsExcept(targetAccountId);
 
   // 切换活跃账号
   activeShopAccountId = targetAccountId;
@@ -5799,7 +5919,7 @@ ipcMain.handle('switch-shop-account', async (event, account) => {
   const ses = session.fromPartition(shopPartition);
   let sessionCookies = await ses.cookies.get({ domain: 'jd.com' });
 
-  // 缓存页面对应的实时 Cookie 已不存在时，该页面环境也必须一起作废。
+  // 没有实时 Cookie 的离线窗口不再占用内存；persist 分区仍然保留。
   if (environmentReused && sessionCookies.length === 0) {
     destroyShopEnvironment(targetAccountId);
   }
@@ -5886,7 +6006,7 @@ async function ensureShopPageWindow(options = {}) {
   console.log('[店铺] 已创建可持续复用的正常页面会话');
 
   // 导航到店铺首页（由用户自行导航到具体页面）
-  shopPageWindow.loadURL('https://shop.jd.com/');
+  shopPageWindow.loadURL(SHOP_BACKEND_HOME_URL);
   rememberShopEnvironment(environmentAccountId, shopPageWindow, null);
 
   return shopPageWindow;

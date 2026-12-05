@@ -61,14 +61,25 @@ function cpScheduleDistanceMinutes(first, second) {
   return Math.min(distance, 24 * 60 - distance);
 }
 
+function isCpLogisticsAddWindowClosed(settings, now = new Date()) {
+  const addAt = cpScheduledAt(settings?.addTime, now);
+  const removeAt = cpScheduledAt(settings?.removeTime, now);
+  // 常规的“白天添加、晚上删除”计划中，删除时间一到就不再补做当天添加。
+  // 添加时间晚于删除时间表示跨午夜计划（例如 22:00 添加、06:00 删除），
+  // 这种情况下晚上仍应允许执行添加。
+  return addAt < removeAt && now >= removeAt;
+}
+
 function getDueCpLogisticsActions(settings, now = new Date()) {
   const runDate = cpDateKey(now);
   const activatedAt = new Date(settings?.activatedAt || 0);
+  const addWindowClosed = isCpLogisticsAddWindowClosed(settings, now);
   const actions = [
     { action: 'add', label: '添加', time: settings?.addTime, lastDate: settings?.lastAddDate },
     { action: 'remove', label: '删除', time: settings?.removeTime, lastDate: settings?.lastRemoveDate }
   ];
   return actions.filter(item => {
+    if (item.action === 'add' && addWindowClosed) return false;
     if (item.lastDate === runDate) return false;
     if (settings?.blockedDate === runDate && settings?.blockedAction === item.action) return false;
     const scheduled = cpScheduledAt(item.time, now);
@@ -589,6 +600,7 @@ module.exports = {
   extractNamedControls,
   findDepartmentService,
   getDueCpLogisticsActions,
+  isCpLogisticsAddWindowClosed,
   isTargetService,
   mutateServiceRows,
   normalizeCpLogisticsTime,

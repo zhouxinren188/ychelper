@@ -15,6 +15,7 @@ const {
 } = require('../src/js/shopSessionState');
 
 assert.strictEqual(isShopLoginUrl('https://passport.shop.jd.com/login/index.action/jdm'), true);
+assert.strictEqual(isShopLoginUrl('https://passport.jd.com/common/loginPage?from=jzt'), true);
 assert.strictEqual(isShopLoginUrl('https://shop.jd.com/jdm/home'), false);
 assert.strictEqual(isTrustedShopLoginFrameUrl('https://passport.shop.jd.com/login/index.action/jdm'), true);
 assert.strictEqual(isTrustedShopLoginFrameUrl('https://safe.jd.com/frame'), true);

@@ -52,8 +52,10 @@ assert.doesNotMatch(main, /requestShopOfficialInfoWithRetry|buildShopOfficialInf
   '主流程不得再等待页面动态签名组件');
 assert.doesNotMatch(main, /await officialInfoCapture\.ready/,
   '店铺资料监听初始化不得阻塞登录页首次导航');
-assert.match(main, /officialInfoCapture\.ready\.catch[\s\S]*shopLoginWindow\.loadURL\('https:\/\/shop\.jd\.com'\)/,
-  '登录窗口必须在后台启动监听后立即加载京麦页面');
+assert.match(main, /officialInfoCapture\.ready\.catch[\s\S]*loadShopLoginEntry\(shopLoginWindow\)/,
+  '登录窗口必须在后台启动监听后立即加载京东官方登录入口');
+assert.match(main, /SHOP_LOGIN_ENTRY_URL = 'https:\/\/passport\.jd\.com\/common\/loginPage\?from=jzt&ReturnUrl='/,
+  '重新登录必须从京东 JZT 官方入口进入并保留既有登录环境');
 assert.match(main, /officialLoginAccount: officialInfo\.loginAccount[\s\S]*vendorId: vendorIdentity\.vendorId[\s\S]*officialShopId: officialInfo\.officialShopId/,
   '店铺账号必须分别保存登录账号、商家ID和店铺ID');
 assert.match(main, /const vendorId = String\(identity\?\.currentVendor\?\.vendorId \|\| ''\)\.trim\(\)/,
@@ -401,14 +403,22 @@ assert.match(renderer, /cfgEnablePurchase'[\s\S]*syncPurchaseJdCheckAvailability
   '采购京配校验选项必须跟随启用采购入库开关联动');
 assert.match(renderer, /purchaseJdLabelPolicy: \$\('#cfgEnablePurchase'\)\.checked \? purchaseJdLabelPolicy : 'none'/,
   '未启用采购入库时不得保存京配去除策略');
-assert.match(renderer, /case 'enablePurchase':[\s\S]*resolvePurchaseJdLabelPolicy\(cfg\) === 'remove'[\s\S]*queryShopGoods\(\{ skus: task\.skus \}\)[\s\S]*filterPurchaseSkusByJdLabel[\s\S]*splitBatches\(purchaseSkus, BATCH_SIZE\)/,
+assert.match(renderer, /case 'enablePurchase':[\s\S]*resolvePurchaseJdLabelPolicy\(cfg\) === 'remove'[\s\S]*queryShopGoods\(\{ skus: executionSkus \}\)[\s\S]*filterPurchaseSkusByJdLabel[\s\S]*splitBatches\(purchaseSkus, BATCH_SIZE\)/,
   '创建采购单前必须按配置只查询一次京配状态并使用剔除后的SKU');
 assert.match(renderer, /resolvePurchaseJdLabelPolicy\(cfg\) === 'cancel'[\s\S]*key: 'cancelJdLabelBeforePurchase'[\s\S]*key: 'enablePurchase'[\s\S]*key: 'jdLabel'/,
   '取消京配策略必须排在采购入库和重新打标之前');
-assert.match(renderer, /case 'cancelJdLabelBeforePurchase':[\s\S]*cancelBeforePurchase[\s\S]*jdSuccessCount !== task\.skus\.length[\s\S]*已停止后续采购和重新打标/,
+assert.match(renderer, /case 'cancelJdLabelBeforePurchase':[\s\S]*cancelBeforePurchase[\s\S]*jdSuccessCount !== executionSkus\.length[\s\S]*已停止后续采购和重新打标/,
   '采购前取消京配未全部成功时必须阻止后续采购和重新打标');
 assert.match(renderer, /for \(const task of pendingTasks\) \{[\s\S]*task\.hasLabelFailure = false;[\s\S]*task\.failedLabelSkus = \[\];[\s\S]*task\.status = 'running';/,
   '失败任务从头重试时必须清除上一次打标失败状态');
+assert.match(renderer, /task\.executionSkus = Array\.isArray\(task\.skus\) \? \[\.\.\.task\.skus\] : \[\]/,
+  '每次从头执行必须恢复完整SKU集合，避免沿用上一次剔除结果');
+assert.match(renderer, /parseShopImportCounts[\s\S]*confirmPartialShopImport[\s\S]*excludeTaskSkus\(task, failedImportSkus\)[\s\S]*后续仅处理/,
+  '店铺商品导入部分失败时必须确认并剔除失败SKU');
+assert.match(renderer, /confirmPartialShopImport[\s\S]*SHOP_IMPORT_CONFIRM_TIMEOUT_MS[\s\S]*foundSkus\.length >= expectedSuccessCount[\s\S]*已停止后续任务，避免误处理SKU/,
+  '异步导入结果未达到接口成功数时不得误删SKU或继续后续步骤');
+assert.match(renderer, /waitForInventoryBeforeJdLabel[\s\S]*const inventorySkus = getTaskExecutionSkus\(task\)[\s\S]*skus: inventorySkus/,
+  '库存门禁只能校验店铺商品导入成功后保留的SKU');
 assert.match(main, /query-shop-goods'[\s\S]*\{ skus \}[\s\S]*params\.set\('shopId', ''\)/,
   '京配状态必须按商家和SKU查询，不能误用CSP店铺编号过滤成空结果');
 assert.match(appStyles, /\.config-item input\[type="checkbox"\]:checked[\s\S]*stroke='%23fff'/,
@@ -604,6 +614,46 @@ assert.deepStrictEqual([...purchaseFilterResult.keep], ['not-labeled', 'missing-
 assert.deepStrictEqual([...purchaseFilterResult.unresolved], ['missing-row', 'missing-fields'],
   '未返回商品或京配字段时应留下诊断记录，但不得误删新SKU');
 
+const importGuardSource = renderer.slice(
+  renderer.indexOf('const SHOP_IMPORT_CONFIRM_INTERVAL_MS'),
+  renderer.indexOf('async function waitForInventoryBeforeJdLabel(')
+);
+const importQueryResponses = [
+  { success: true, results: { a: { raw: { id: 1 } } } },
+  { success: true, results: { a: { raw: { id: 1 } }, b: { raw: { id: 2 } } } }
+];
+const importGuardScope = {
+  stopRequested: false,
+  addLog() {},
+  sleep: async () => {},
+  window: {
+    electronAPI: {
+      queryShopGoods: async () => importQueryResponses.shift()
+    }
+  }
+};
+vm.runInNewContext(importGuardSource, importGuardScope);
+const parsedImportCounts = importGuardScope.parseShopImportCounts({
+  data: { msg: '导入成功，成功2条，失败1条，将进入后台任务处理阶段' }
+});
+assert.deepStrictEqual(
+  { successCount: parsedImportCounts.successCount, failCount: parsedImportCounts.failCount },
+  { successCount: 2, failCount: 1 },
+  '必须从店铺商品导入响应中准确解析成功和失败数量'
+);
+
+async function testPartialShopImportExclusion() {
+  const failedSkus = await importGuardScope.confirmPartialShopImport(
+    {}, ['a', 'b', 'c'], parsedImportCounts.successCount, '3个SKU'
+  );
+  assert.deepStrictEqual([...failedSkus], ['c'], '异步结果收齐后必须识别未进入店铺商品列表的SKU');
+  const task = { skus: ['a', 'b', 'c'], executionSkus: ['a', 'b', 'c'], failedLabelSkus: [] };
+  importGuardScope.excludeTaskSkus(task, failedSkus);
+  assert.deepStrictEqual([...task.executionSkus], ['a', 'b'], '失败SKU不得进入后续任务');
+  assert.deepStrictEqual([...task.failedLabelSkus], ['c'], '失败SKU必须保留用于结果提示');
+  assert.strictEqual(task.hasLabelFailure, true, '部分导入失败必须使任务最终显示部分成功');
+}
+
 async function testUnifiedInventoryTaskCreation() {
   const targetShop = {
     value: 'CSP0020000000002', label: '目标店铺（225737397）', spShopNo: '225737397',
@@ -704,7 +754,7 @@ async function testUnifiedInventoryTaskCreation() {
   }
 }
 
-testUnifiedInventoryTaskCreation().then(() => {
+Promise.all([testPartialShopImportExclusion(), testUnifiedInventoryTaskCreation()]).then(() => {
   console.log('店铺商品任务队列与统一库存身份创建测试通过');
 }).catch(error => {
   console.error(error);

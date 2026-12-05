@@ -144,6 +144,7 @@ assert.throws(
 
 const beforeAdd = new Date('2026-09-13T08:59:00+08:00');
 const afterAdd = new Date('2026-09-13T09:01:00+08:00');
+const afterRemove = new Date('2026-09-13T18:01:00+08:00');
 const normalSchedule = {
   addTime: '09:00',
   removeTime: '18:00',
@@ -155,6 +156,21 @@ const normalSchedule = {
 };
 assert.deepStrictEqual(getDueCpLogisticsActions(normalSchedule, beforeAdd), []);
 assert.deepStrictEqual(getDueCpLogisticsActions(normalSchedule, afterAdd).map(item => item.action), ['add']);
+assert.deepStrictEqual(
+  getDueCpLogisticsActions(normalSchedule, afterRemove).map(item => item.action),
+  ['remove'],
+  '删除时间后首次启动时应跳过当天添加并直接删除'
+);
+assert.deepStrictEqual(getDueCpLogisticsActions({
+  ...normalSchedule,
+  lastRemoveDate: '2026-09-13'
+}, afterRemove), [], '当天删除完成后不得再次补做添加');
+assert.deepStrictEqual(getDueCpLogisticsActions({
+  ...normalSchedule,
+  addTime: '22:00',
+  removeTime: '06:00'
+}, new Date('2026-09-13T23:00:00+08:00')).map(item => item.action), ['remove', 'add'],
+  '跨午夜计划在晚间仍应允许执行添加');
 assert.deepStrictEqual(getDueCpLogisticsActions({
   ...normalSchedule,
   activatedAt: '2026-09-13T09:00:30+08:00'
